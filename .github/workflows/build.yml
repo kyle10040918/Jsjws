@@ -22,8 +22,19 @@ jobs:
                   applicationId 'app.dama.browser'
                   minSdk 29
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '2').toInteger())
+                  versionName '1.1'
+              }
+              signingConfigs {
+                  debug {
+                      def key = rootProject.file('dama.keystore')
+                      if (key.exists()) {
+                          storeFile key
+                          storePassword 'android'
+                          keyAlias 'dama'
+                          keyPassword 'android'
+                      }
+                  }
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -71,7 +82,7 @@ jobs:
             const FIELDS = {
               code: ['code', 'shortcode'],
               videos: 'video_versions', images: 'image_versions2', carousel: 'carousel_media',
-              oldVideo: 'video_url', oldImage: 'display_url', oldCarousel: 'edge_sidecar_to_children'
+              oldVideo: 'video_url', oldImage: 'display_url', oldCarousel: 'edge_sidecar_to_children', type: 'media_type'
             };
             const HINT = /"(?:video_versions|image_versions2|video_url|display_url)"/;
             const LINK = /\/(?:reels?|p|tv)\/([\w-]{5,64})/;
@@ -100,14 +111,16 @@ jobs:
                   const old = o[FIELDS.oldCarousel];
                   const many = Array.isArray(o[FIELDS.carousel]) ? o[FIELDS.carousel]
                     : old && Array.isArray(old.edges) ? old.edges.map(e => e && e.node) : null;
-                  const items = (many && many.length ? many : [o]).map(single).filter(Boolean);
+                  const parts = many && many.length ? many : [o];
+                  const items = parts.map(single).filter(Boolean);
+                  const photo = parts.every(m => m && m[FIELDS.type] === 1);
                   const before = posts.get(code);
                   const videos = list => list.filter(x => x.kind === 'video').length;
                   if (items.length && (!before || items.length > before.items.length ||
                       items.length === before.items.length && videos(items) >= videos(before.items))) {
                     const who = o.user || o.owner || {};
                     posts.delete(code);
-                    posts.set(code, { code, user: who.username || (before && before.user) || '', items });
+                    posts.set(code, { code, user: who.username || (before && before.user) || '', items, photo });
                     if (posts.size > 400) posts.delete(posts.keys().next().value);
                   }
                 }
@@ -167,8 +180,327 @@ jobs:
               return { code: code || '', items: [], diag: 'page=' + location.pathname.split('/')[1] + ' code=' + !!code +
                 ' posts=' + posts.size + ' video=' + (video ? (video.currentSrc || 'empty').split(':')[0] : 'none') };
             }
-            window.__dama = { pick };
+            // ---- 채널 일괄 저장
+            const MAX = 300;
+            const wait = ms => new Promise(done => setTimeout(done, ms));
+            const onlyVideos = post => post && post.items.some(x => x.kind === 'video')
+              ? { code: post.code, user: post.user, items: post.items.filter(x => x.kind === 'video') } : null;
+            const readScripts = doc => {
+              for (const s of doc.querySelectorAll('script[type="application/json"]')) read(s.textContent);
+            };
+
+            let scanning = null, resolving = null;
+
+            function scan() {
+              if (!scanning) {
+                scanning = { state: 'run', codes: new Set() };
+                crawl(scanning).catch(() => {}).then(() => { scanning.state = 'done'; });
+              }
+              const result = { state: scanning.state, found: scanning.codes.size, ready: [], missing: [] };
+              if (scanning.state === 'done') {
+                for (const code of scanning.codes) {
+                  const post = posts.get(code), video = onlyVideos(post);
+                  if (video) result.ready.push(video);
+                  else if (!post || !post.photo) result.missing.push(code);
+                }
+              }
+              return result;
+            }
+
+            async function crawl(job) {
+              const owner = location.pathname.split('/')[1].toLowerCase();
+              readScripts(document);
+              for (let quiet = 0; quiet < 6 && job.codes.size < MAX; quiet++) {
+                const before = job.codes.size;
+                for (const a of document.querySelectorAll('a[href]')) {
+                  const hit = a.pathname.match(LINK), first = a.pathname.split('/')[1].toLowerCase();
+                  if (hit && job.codes.size < MAX && (first === owner || /^(reels?|p|tv)$/.test(first))) job.codes.add(hit[1]);
+                }
+                if (job.codes.size > before) quiet = -1;
+                const page = document.scrollingElement;
+                page.scrollTo(0, page.scrollHeight);
+                await wait(1300);
+              }
+            }
+
+            function resolve(codes) {
+              if (!resolving) {
+                resolving = { state: 'run', done: 0, ready: [], failed: [] };
+                fetchPosts(resolving, codes);
+              }
+              return { state: resolving.state, done: resolving.done, ready: resolving.ready.splice(0), failed: resolving.failed };
+            }
+
+            async function fetchPosts(job, codes) {
+              for (const code of codes) {
+                try {
+                  const answer = await realFetch('/p/' + code + '/', { credentials: 'same-origin' });
+                  if (answer.status === 429) { job.state = 'limited'; return; }
+                  if (/\/(accounts\/login|challenge)/.test(answer.url)) { job.state = 'login'; return; }
+                  readScripts(new DOMParser().parseFromString(await answer.text(), 'text/html'));
+                } catch {}
+                const post = posts.get(code), video = onlyVideos(post);
+                if (video) job.ready.push(video);
+                else if (!post || !post.photo) job.failed.push(code);
+                job.done++;
+                await wait(1500 + Math.random() * 1000);
+              }
+              job.state = 'done';
+            }
+
+            window.__dama = { pick, scan, resolve };
           })();
+          DAMA_EOF
+          mkdir -p 'app/src/main/java/app/dama/browser'
+          cat > 'app/src/main/java/app/dama/browser/ChannelSaver.java' <<'DAMA_EOF'
+          package app.dama.browser;
+
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.webkit.WebView;
+
+          import org.json.JSONArray;
+          import org.json.JSONException;
+          import org.json.JSONObject;
+
+          import java.util.ArrayDeque;
+          import java.util.Collection;
+          import java.util.Deque;
+          import java.util.HashSet;
+          import java.util.LinkedHashSet;
+          import java.util.Set;
+
+          /** 채널의 릴스 탭과 게시물 탭을 훑고, 주소가 빠진 영상은 게시물을 하나씩 열어 채운다. 메인 스레드에서만 쓴다. */
+          final class ChannelSaver {
+              interface Host {
+                  boolean isSaved(String code);
+                  boolean savePost(JSONObject post);
+                  void onProgress(String text);
+                  void onFinished(String title, String message);
+              }
+
+              private enum Step { REELS, GRID, RESOLVE, OPEN }
+
+              private static final String SITE = "https://www.instagram.com/";
+              private static final int TICK_MS = 1000;
+              private static final int PAGE_TICKS = 25;
+              private static final int OPEN_TICKS = 12;
+              private static final int OPEN_FAILURES = 3;
+
+              private final WebView web;
+              private final Host host;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Set<String> missing = new LinkedHashSet<>();
+              private final Set<String> handled = new HashSet<>();
+              private final Deque<String> toOpen = new ArrayDeque<>();
+              private Step step;
+              private String user;
+              private String resolveCall;
+              private boolean again;
+              private boolean running;
+              private int run;
+              private int idle;
+              private int queued;
+              private int skipped;
+              private int failed;
+              private int failuresInRow;
+
+              ChannelSaver(WebView web, Host host) {
+                  this.web = web;
+                  this.host = host;
+              }
+
+              boolean running() {
+                  return running;
+              }
+
+              void start(String name, boolean everything) {
+                  user = name;
+                  again = everything;
+                  missing.clear();
+                  handled.clear();
+                  toOpen.clear();
+                  queued = skipped = failed = failuresInRow = 0;
+                  running = true;
+                  run++;
+                  openPage(Step.REELS, user + "/reels/");
+              }
+
+              void stop() {
+                  if (running) finish("중지했어요", "");
+              }
+
+              void cancel() {
+                  running = false;
+                  run++;
+                  handler.removeCallbacksAndMessages(null);
+              }
+
+              private void openPage(Step next, String path) {
+                  step = next;
+                  idle = 0;
+                  web.loadUrl(SITE + path);
+                  report("여는 중");
+                  later();
+              }
+
+              private void later() {
+                  int current = run;
+                  handler.postDelayed(() -> {
+                      if (current == run) tick();
+                  }, TICK_MS);
+              }
+
+              private void tick() {
+                  String path = step == Step.REELS ? user + "/reels" : step == Step.OPEN ? null : user;
+                  String guard = path == null
+                          ? "location.pathname.includes(" + JSONObject.quote("/" + toOpen.peek()) + ")"
+                          : "location.pathname.replace(/\\/+$/,'').toLowerCase()===" + JSONObject.quote("/" + path) + ".toLowerCase()";
+                  String call = step == Step.OPEN ? "pick()" : step == Step.RESOLVE ? resolveCall : "scan()";
+                  int current = run;
+                  web.evaluateJavascript("window.__dama&&document.readyState!=='loading'&&" + guard + "?window.__dama." + call + ":null",
+                          json -> {
+                              if (current == run) receive(json);
+                          });
+              }
+
+              private void receive(String json) {
+                  JSONObject result = null;
+                  try {
+                      if (json != null && json.startsWith("{")) result = new JSONObject(json);
+                  } catch (JSONException ignored) {
+                      // 읽지 못한 응답은 아래에서 응답 없음으로 처리한다.
+                  }
+                  if (step == Step.OPEN) receiveOpened(result);
+                  else if (result == null) {
+                      if (++idle < PAGE_TICKS) later();
+                      else afterPage();
+                  } else if (step == Step.RESOLVE) receiveResolved(result);
+                  else receiveScan(result);
+              }
+
+              private void receiveScan(JSONObject result) {
+                  idle = 0;
+                  if (!"done".equals(result.optString("state"))) {
+                      report("영상 찾는 중 " + result.optInt("found") + "개");
+                      later();
+                      return;
+                  }
+                  saveAll(result.optJSONArray("ready"));
+                  JSONArray codes = result.optJSONArray("missing");
+                  for (int i = 0; codes != null && i < codes.length(); i++) {
+                      String code = codes.optString(i);
+                      if (handled.contains(code)) continue;
+                      if (!again && host.isSaved(code)) {
+                          handled.add(code);
+                          skipped++;
+                      } else missing.add(code);
+                  }
+                  missing.removeAll(handled);
+                  afterPage();
+              }
+
+              private void afterPage() {
+                  if (step == Step.REELS) openPage(Step.GRID, user + "/");
+                  else if (step == Step.GRID && !missing.isEmpty()) {
+                      step = Step.RESOLVE;
+                      idle = 0;
+                      resolveCall = "resolve(" + new JSONArray((Collection<?>) missing) + ")";
+                      tick();
+                  } else if (step == Step.RESOLVE) {
+                      missing.removeAll(handled);
+                      toOpen.addAll(missing);
+                      openNext();
+                  } else finish("다 받았어요", "");
+              }
+
+              private void receiveResolved(JSONObject result) {
+                  idle = 0;
+                  saveAll(result.optJSONArray("ready"));
+                  String state = result.optString("state");
+                  report("영상 주소 확인 " + result.optInt("done") + "/" + missing.size());
+                  if ("run".equals(state)) later();
+                  else if ("limited".equals(state)) finish("잠시 멈췄어요", "인스타그램이 요청을 제한했어요. 몇 시간 뒤 '새 영상만'으로 이어 받으세요.");
+                  else if ("login".equals(state)) finish("로그인이 필요해요", "앱 화면에서 인스타그램에 로그인한 뒤 다시 시작하세요.");
+                  else {
+                      JSONArray codes = result.optJSONArray("failed");
+                      for (int i = 0; codes != null && i < codes.length(); i++) toOpen.add(codes.optString(i));
+                      toOpen.removeAll(handled);
+                      openNext();
+                  }
+              }
+
+              private void openNext() {
+                  if (toOpen.isEmpty()) finish("다 받았어요", "");
+                  else if (failuresInRow >= OPEN_FAILURES) {
+                      failed += toOpen.size();
+                      finish("일부를 못 받았어요", "영상 주소를 못 찾았어요. 이 화면을 캡처해 주세요.");
+                  } else openPage(Step.OPEN, "p/" + toOpen.peek() + "/");
+              }
+
+              private void receiveOpened(JSONObject post) {
+                  String code = toOpen.peek();
+                  JSONArray items = post == null ? null : post.optJSONArray("items");
+                  boolean photo = post != null && post.optBoolean("photo");
+                  if (!photo && (items == null || !hasVideo(items)) && ++idle < OPEN_TICKS) {
+                      report("게시물 여는 중, 남은 " + toOpen.size() + "개");
+                      later();
+                      return;
+                  }
+                  toOpen.remove();
+                  if (photo || items != null && hasVideo(items) && save(post)) failuresInRow = 0;
+                  else {
+                      failed++;
+                      failuresInRow++;
+                  }
+                  handled.add(code);
+                  openNext();
+              }
+
+              private static boolean hasVideo(JSONArray items) {
+                  for (int i = 0; i < items.length(); i++) {
+                      JSONObject item = items.optJSONObject(i);
+                      if (item != null && "video".equals(item.optString("kind"))) return true;
+                  }
+                  return false;
+              }
+
+              private void saveAll(JSONArray posts) {
+                  for (int i = 0; posts != null && i < posts.length(); i++) {
+                      JSONObject post = posts.optJSONObject(i);
+                      if (post != null && !handled.contains(post.optString("code")) && !save(post)) failed++;
+                  }
+              }
+
+              /** 이미 받은 영상도 처리된 것으로 본다. */
+              private boolean save(JSONObject post) {
+                  String code = post.optString("code");
+                  handled.add(code);
+                  if (!again && host.isSaved(code)) {
+                      skipped++;
+                      return true;
+                  }
+                  try {
+                      if (post.optString("user").isEmpty()) post.put("user", user);
+                  } catch (JSONException ignored) {
+                      // 계정 이름은 파일 이름에만 쓰인다.
+                  }
+                  if (!host.savePost(post)) return false;
+                  queued++;
+                  return true;
+              }
+
+              private void report(String text) {
+                  host.onProgress(text + "\n저장 " + queued + "개");
+              }
+
+              private void finish(String title, String note) {
+                  cancel();
+                  String counts = "저장 시작 " + queued + "개\n이미 받은 영상 " + skipped + "개\n실패 " + failed + "개";
+                  if (queued + skipped + failed == 0 && note.isEmpty()) note = "영상을 못 찾았어요. 비공개 채널이거나 로그인이 필요할 수 있어요.";
+                  host.onFinished(title, note.isEmpty() ? counts : counts + "\n\n" + note);
+              }
+          }
           DAMA_EOF
           mkdir -p 'app/src/main/java/app/dama/browser'
           cat > 'app/src/main/java/app/dama/browser/MainActivity.java' <<'DAMA_EOF'
@@ -181,6 +513,7 @@ jobs:
           import android.content.ClipData;
           import android.content.ClipboardManager;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.graphics.Bitmap;
           import android.graphics.Color;
           import android.graphics.Typeface;
@@ -191,6 +524,7 @@ jobs:
           import android.view.Gravity;
           import android.view.View;
           import android.view.ViewGroup;
+          import android.view.WindowManager;
           import android.view.inputmethod.EditorInfo;
           import android.view.inputmethod.InputMethodManager;
           import android.webkit.CookieManager;
@@ -203,6 +537,7 @@ jobs:
           import android.widget.EditText;
           import android.widget.LinearLayout;
           import android.widget.ProgressBar;
+          import android.widget.TextView;
           import android.widget.Toast;
 
           import androidx.webkit.WebViewCompat;
@@ -216,14 +551,22 @@ jobs:
           import java.io.IOException;
           import java.io.InputStream;
           import java.nio.charset.StandardCharsets;
+          import java.util.Arrays;
           import java.util.Collections;
+          import java.util.HashSet;
+          import java.util.Locale;
+          import java.util.Set;
           import java.util.regex.Matcher;
           import java.util.regex.Pattern;
 
-          public final class MainActivity extends Activity {
+          public final class MainActivity extends Activity implements ChannelSaver.Host {
               private static final String HOME = "https://www.instagram.com/";
               private static final Pattern POST_LINK = Pattern.compile(
                       "https?://(?:www\\.|m\\.)?instagram\\.com/(?:[\\w.]+/)?((?:reels?|p|tv|share)/[\\w/-]+)");
+              private static final Pattern PROFILE_LINK = Pattern.compile(
+                      "instagram\\.com/@?([A-Za-z0-9_.]{1,30})/?(?:(?:reels|tagged)/?)?(?:[?#]\\S*)?(?:\\s|$)");
+              private static final Set<String> NOT_PROFILES = new HashSet<>(Arrays.asList("explore", "reels", "reel", "p", "tv",
+                      "share", "direct", "accounts", "stories", "about", "legal", "challenge", "web"));
               private static final Pattern USER_NAME = Pattern.compile("@?([A-Za-z0-9_.]{1,30})");
               private static final int BG = Color.rgb(16, 19, 18);
               private static final int CARD = Color.rgb(41, 48, 45);
@@ -235,13 +578,20 @@ jobs:
               private ProgressBar progress;
               private String collector;
               private boolean injectedAtStart;
+              private LinearLayout tools;
+              private LinearLayout channelBar;
+              private TextView channelText;
+              private ChannelSaver channel;
+              private SharedPreferences saved;
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
                   collector = readAsset("collector.js");
+                  saved = getSharedPreferences("saved", MODE_PRIVATE);
                   buildLayout();
                   setUpWeb();
+                  channel = new ChannelSaver(web, this);
                   if (state != null && web.restoreState(state) != null) return;
                   if (!openShared(getIntent())) web.loadUrl(HOME);
               }
@@ -261,7 +611,7 @@ jobs:
               @Override
               protected void onPause() {
                   super.onPause();
-                  web.onPause();
+                  if (!channel.running()) web.onPause();
                   CookieManager.getInstance().flush();
               }
 
@@ -273,6 +623,7 @@ jobs:
 
               @Override
               protected void onDestroy() {
+                  channel.cancel();
                   ((ViewGroup) web.getParent()).removeView(web);
                   web.destroy();
                   super.onDestroy();
@@ -281,7 +632,8 @@ jobs:
               @Override
               @SuppressWarnings("deprecation")
               public void onBackPressed() {
-                  if (web.canGoBack()) web.goBack();
+                  if (channel.running()) say("먼저 중지를 누르세요");
+                  else if (web.canGoBack()) web.goBack();
                   else super.onBackPressed();
               }
 
@@ -292,7 +644,7 @@ jobs:
 
                   LinearLayout bar = row();
                   address = new EditText(this);
-                  address.setHint("링크나 계정 이름");
+                  address.setHint("링크나 채널 이름");
                   address.setSingleLine(true);
                   address.setTextColor(INK);
                   address.setHintTextColor(Color.rgb(163, 173, 166));
@@ -316,7 +668,16 @@ jobs:
                   web.setBackgroundColor(BG);
                   root.addView(web, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-                  LinearLayout tools = row();
+                  channelBar = row();
+                  channelText = new TextView(this);
+                  channelText.setTextColor(INK);
+                  channelText.setTextSize(15);
+                  channelBar.addView(channelText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                  channelBar.addView(button("중지", KEY, Color.rgb(29, 22, 0), view -> channel.stop()), spaced(0));
+                  channelBar.setVisibility(View.GONE);
+                  root.addView(channelBar);
+
+                  tools = row();
                   tools.addView(button("홈", CARD, INK, view -> web.loadUrl(HOME)), new LinearLayout.LayoutParams(0, dp(48), 1));
                   tools.addView(button("새로고침", CARD, INK, view -> web.reload()), spaced(1.3f));
                   tools.addView(button("보관함", CARD, INK, view -> openDownloads()), spaced(1.2f));
@@ -403,26 +764,91 @@ jobs:
                   return url != null && "www.instagram.com".equals(Uri.parse(url).getHost());
               }
 
+              private static String profileOf(String url) {
+                  if (!onInstagram(url)) return null;
+                  Matcher profile = PROFILE_LINK.matcher(url);
+                  return profile.find() && !NOT_PROFILES.contains(profile.group(1).toLowerCase(Locale.ROOT)) ? profile.group(1) : null;
+              }
+
               private boolean openShared(Intent intent) {
                   if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return false;
                   String text = intent.getStringExtra(Intent.EXTRA_TEXT);
-                  Matcher link = POST_LINK.matcher(text == null ? "" : text);
-                  if (!link.find()) {
-                      say("인스타그램 게시물 링크가 아니에요");
-                      return false;
+                  if (text != null && open(text, false)) return true;
+                  say("인스타그램 링크가 아니에요");
+                  return false;
+              }
+
+              private boolean open(String text, boolean allowName) {
+                  if (channel.running()) {
+                      say("먼저 중지를 누르세요");
+                      return true;
                   }
-                  web.loadUrl(HOME + link.group(1));
-                  say("화면이 뜨면 저장을 누르세요");
+                  Matcher post = POST_LINK.matcher(text);
+                  if (post.find()) {
+                      web.loadUrl(HOME + post.group(1));
+                      say("화면이 뜨면 저장을 누르세요");
+                      return true;
+                  }
+                  Matcher profile = PROFILE_LINK.matcher(text);
+                  Matcher name = USER_NAME.matcher(text.trim());
+                  String user = profile.find() ? profile.group(1) : allowName && name.matches() ? name.group(1) : null;
+                  if (user == null || NOT_PROFILES.contains(user.toLowerCase(Locale.ROOT))) return false;
+                  web.loadUrl(HOME + user + "/");
+                  askChannel(user);
                   return true;
               }
 
+              private void askChannel(String user) {
+                  new AlertDialog.Builder(this)
+                          .setTitle(user + " 영상 모두 받기")
+                          .setMessage("채널을 끝까지 훑어 영상만 받아요. 한 번에 최대 300개예요.\n\n받는 동안 이 화면을 켜두세요.")
+                          .setPositiveButton("새 영상만", (dialog, which) -> startChannel(user, false))
+                          .setNeutralButton("전부 다시", (dialog, which) -> startChannel(user, true))
+                          .setNegativeButton("닫기", null)
+                          .show();
+              }
+
+              private void startChannel(String user, boolean again) {
+                  tools.setVisibility(View.GONE);
+                  channelBar.setVisibility(View.VISIBLE);
+                  web.setOnTouchListener((view, event) -> true);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  channel.start(user, again);
+              }
+
+              @Override
+              public boolean isSaved(String code) {
+                  return saved.contains(code);
+              }
+
+              @Override
+              public boolean savePost(JSONObject post) {
+                  return enqueuePost(post, true) > 0;
+              }
+
+              @Override
+              public void onProgress(String text) {
+                  channelText.setText(text);
+              }
+
+              @Override
+              public void onFinished(String title, String message) {
+                  tools.setVisibility(View.VISIBLE);
+                  channelBar.setVisibility(View.GONE);
+                  web.setOnTouchListener(null);
+                  getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  if (isFinishing() || isDestroyed()) return;
+                  new AlertDialog.Builder(this)
+                          .setTitle(title)
+                          .setMessage(message)
+                          .setPositiveButton("보관함", (dialog, which) -> openDownloads())
+                          .setNegativeButton("닫기", null)
+                          .show();
+              }
+
               private void openTyped(String text) {
-                  Matcher link = POST_LINK.matcher(text);
-                  Matcher user = USER_NAME.matcher(text.trim());
-                  if (link.find()) web.loadUrl(HOME + link.group(1));
-                  else if (user.matches()) web.loadUrl(HOME + user.group(1) + "/");
-                  else {
-                      say("인스타그램 링크나 계정 이름을 넣으세요");
+                  if (!open(text, true)) {
+                      say("인스타그램 링크나 채널 이름을 넣으세요");
                       return;
                   }
                   address.setText("");
@@ -442,6 +868,11 @@ jobs:
                       say("인스타그램 화면에서 눌러주세요");
                       return;
                   }
+                  String user = profileOf(web.getUrl());
+                  if (user != null) {
+                      askChannel(user);
+                      return;
+                  }
                   web.evaluateJavascript("window.__dama ? window.__dama.pick() : null", this::savePicked);
               }
 
@@ -458,15 +889,7 @@ jobs:
                           explain(post.optString("diag"));
                           return;
                       }
-                      String base = (post.optString("user") + "_" + post.optString("code")).replaceAll("[^A-Za-z0-9_.-]", "")
-                              .replaceAll("^[_.]+", "");
-                      int queued = 0;
-                      for (int i = 0; i < Math.min(items.length(), 30); i++) {
-                          JSONObject item = items.getJSONObject(i);
-                          boolean video = "video".equals(item.optString("kind"));
-                          String name = base + (items.length() > 1 ? "_" + (i + 1) : "") + (video ? ".mp4" : ".jpg");
-                          if (enqueue(item.optString("url"), name, video)) queued++;
-                      }
+                      int queued = enqueuePost(post, false);
                       if (queued > 0) say(queued + "개를 저장하고 있어요");
                       else explain("url=rejected");
                   } catch (JSONException error) {
@@ -474,7 +897,24 @@ jobs:
                   }
               }
 
-              private boolean enqueue(String url, String name, boolean video) {
+              private int enqueuePost(JSONObject post, boolean quiet) {
+                  JSONArray items = post.optJSONArray("items");
+                  if (items == null) return 0;
+                  String code = post.optString("code");
+                  String base = (post.optString("user") + "_" + code).replaceAll("[^A-Za-z0-9_.-]", "").replaceAll("^[_.]+", "");
+                  int queued = 0;
+                  for (int i = 0; i < Math.min(items.length(), 30); i++) {
+                      JSONObject item = items.optJSONObject(i);
+                      if (item == null) continue;
+                      boolean video = "video".equals(item.optString("kind"));
+                      String name = base + (items.length() > 1 ? "_" + (i + 1) : "") + (video ? ".mp4" : ".jpg");
+                      if (enqueue(item.optString("url"), name, video, quiet)) queued++;
+                  }
+                  if (queued > 0 && !code.isEmpty()) saved.edit().putBoolean(code, true).apply();
+                  return queued;
+              }
+
+              private boolean enqueue(String url, String name, boolean video, boolean quiet) {
                   Uri uri = Uri.parse(url);
                   String host = uri.getHost();
                   if (!"https".equals(uri.getScheme()) || host == null
@@ -484,7 +924,8 @@ jobs:
                               .setTitle(name)
                               .setMimeType(video ? "video/mp4" : "image/jpeg")
                               .addRequestHeader("User-Agent", web.getSettings().getUserAgentString())
-                              .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                              .setNotificationVisibility(quiet ? DownloadManager.Request.VISIBILITY_VISIBLE
+                                      : DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                               .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Dama/" + name);
                       getSystemService(DownloadManager.class).enqueue(request);
                       return true;
@@ -574,6 +1015,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: actions/cache@v4
+        with:
+          path: dama.keystore
+          key: dama-signing-key
+      - name: Signing key
+        run: |
+          [ -f dama.keystore ] || keytool -genkeypair -keystore dama.keystore -storetype PKCS12 -storepass android -keypass android -alias dama -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Dama"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
