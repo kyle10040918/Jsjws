@@ -1,0 +1,589 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write project
+        run: |
+          set -euo pipefail
+          mkdir -p 'app'
+          cat > 'app/build.gradle' <<'DAMA_EOF'
+          plugins { id 'com.android.application' }
+
+          android {
+              namespace 'app.dama.browser'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'app.dama.browser'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies { implementation 'androidx.webkit:webkit:1.12.1' }
+          DAMA_EOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'DAMA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          DAMA_EOF
+          mkdir -p 'app/src/main/assets'
+          cat > 'app/src/main/assets/collector.js' <<'DAMA_EOF'
+          // 인스타그램 웹이 받아온 게시물 데이터에서 영상·사진 주소를 모은다.
+          // 필드 이름은 비공식이라 인스타그램이 바꾸면 FIELDS만 고치면 된다.
+          (() => {
+            if (window.__dama) return;
+            const FIELDS = {
+              code: ['code', 'shortcode'],
+              videos: 'video_versions', images: 'image_versions2', carousel: 'carousel_media',
+              oldVideo: 'video_url', oldImage: 'display_url', oldCarousel: 'edge_sidecar_to_children'
+            };
+            const HINT = /"(?:video_versions|image_versions2|video_url|display_url)"/;
+            const LINK = /\/(?:reels?|p|tv)\/([\w-]{5,64})/;
+            const posts = new Map(), scanned = new WeakSet();
+            const largest = list => list.filter(x => x && x.url)
+              .reduce((a, b) => !a || (b.width || 0) * (b.height || 0) > (a.width || 0) * (a.height || 0) ? b : a, null);
+
+            function single(m) {
+              if (!m) return null;
+              const v = Array.isArray(m[FIELDS.videos]) && largest(m[FIELDS.videos]);
+              if (v) return { kind: 'video', url: v.url };
+              if (m[FIELDS.oldVideo]) return { kind: 'video', url: m[FIELDS.oldVideo] };
+              const c = m[FIELDS.images] && m[FIELDS.images].candidates;
+              const i = Array.isArray(c) && largest(c);
+              if (i) return { kind: 'image', url: i.url };
+              return m[FIELDS.oldImage] ? { kind: 'image', url: m[FIELDS.oldImage] } : null;
+            }
+
+            function walk(root) {
+              const stack = [root];
+              while (stack.length) {
+                const o = stack.pop();
+                if (!o || typeof o !== 'object') continue;
+                const code = FIELDS.code.map(k => o[k]).find(x => typeof x === 'string' && /^[\w-]{5,64}$/.test(x));
+                if (code) {
+                  const old = o[FIELDS.oldCarousel];
+                  const many = Array.isArray(o[FIELDS.carousel]) ? o[FIELDS.carousel]
+                    : old && Array.isArray(old.edges) ? old.edges.map(e => e && e.node) : null;
+                  const items = (many && many.length ? many : [o]).map(single).filter(Boolean);
+                  const before = posts.get(code);
+                  const videos = list => list.filter(x => x.kind === 'video').length;
+                  if (items.length && (!before || items.length > before.items.length ||
+                      items.length === before.items.length && videos(items) >= videos(before.items))) {
+                    const who = o.user || o.owner || {};
+                    posts.delete(code);
+                    posts.set(code, { code, user: who.username || (before && before.user) || '', items });
+                    if (posts.size > 400) posts.delete(posts.keys().next().value);
+                  }
+                }
+                for (const k in o) if (o[k] && typeof o[k] === 'object') stack.push(o[k]);
+              }
+            }
+
+            function read(text) {
+              if (typeof text !== 'string' || !HINT.test(text)) return;
+              text = text.replace(/^for\s*\(;;\);/, '');
+              try { walk(JSON.parse(text)); }
+              catch { for (const line of text.split('\n')) try { walk(JSON.parse(line)); } catch {} }
+            }
+
+            const realFetch = window.fetch;
+            window.fetch = function (...args) {
+              const answer = realFetch.apply(this, args);
+              answer.then(r => {
+                if (/json|javascript|text\/plain/.test(r.headers.get('content-type') || '')) return r.clone().text().then(read);
+              }).catch(() => {});
+              return answer;
+            };
+            const realSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.send = function (...args) {
+              this.addEventListener('load', () => {
+                try {
+                  if (this.responseType === '' || this.responseType === 'text') read(this.responseText);
+                  else if (this.responseType === 'json') walk(this.response);
+                } catch {}
+              });
+              return realSend.apply(this, args);
+            };
+
+            const shown = el => {
+              const r = el.getBoundingClientRect();
+              return Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0)) *
+                     Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+            };
+            const top = list => [...list].map(el => [shown(el), el]).filter(x => x[0] > 0).sort((a, b) => b[0] - a[0]).map(x => x[1])[0];
+
+            function pick() {
+              for (const s of document.querySelectorAll('script[type="application/json"]')) {
+                if (!scanned.has(s)) { scanned.add(s); read(s.textContent); }
+              }
+              const video = top(document.querySelectorAll('video'));
+              let code = (location.pathname.match(LINK) || [])[1];
+              if (!code) {
+                const article = top(document.querySelectorAll('article'));
+                const link = article && [...article.querySelectorAll('a[href]')].map(a => a.pathname.match(LINK)).find(Boolean);
+                code = link && link[1];
+              }
+              const post = code && posts.get(code);
+              if (post) return post;
+              if (video && /^https:/.test(video.currentSrc)) {
+                return { code: code || 'video', user: '', items: [{ kind: 'video', url: video.currentSrc }] };
+              }
+              return { code: code || '', items: [], diag: 'page=' + location.pathname.split('/')[1] + ' code=' + !!code +
+                ' posts=' + posts.size + ' video=' + (video ? (video.currentSrc || 'empty').split(':')[0] : 'none') };
+            }
+            window.__dama = { pick };
+          })();
+          DAMA_EOF
+          mkdir -p 'app/src/main/java/app/dama/browser'
+          cat > 'app/src/main/java/app/dama/browser/MainActivity.java' <<'DAMA_EOF'
+          package app.dama.browser;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.DownloadManager;
+          import android.content.ActivityNotFoundException;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Intent;
+          import android.graphics.Bitmap;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.InputMethodManager;
+          import android.webkit.CookieManager;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.Toast;
+
+          import androidx.webkit.WebViewCompat;
+          import androidx.webkit.WebViewFeature;
+
+          import org.json.JSONArray;
+          import org.json.JSONException;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Collections;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public final class MainActivity extends Activity {
+              private static final String HOME = "https://www.instagram.com/";
+              private static final Pattern POST_LINK = Pattern.compile(
+                      "https?://(?:www\\.|m\\.)?instagram\\.com/(?:[\\w.]+/)?((?:reels?|p|tv|share)/[\\w/-]+)");
+              private static final Pattern USER_NAME = Pattern.compile("@?([A-Za-z0-9_.]{1,30})");
+              private static final int BG = Color.rgb(16, 19, 18);
+              private static final int CARD = Color.rgb(41, 48, 45);
+              private static final int INK = Color.rgb(243, 245, 239);
+              private static final int KEY = Color.rgb(255, 197, 68);
+
+              private WebView web;
+              private EditText address;
+              private ProgressBar progress;
+              private String collector;
+              private boolean injectedAtStart;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  collector = readAsset("collector.js");
+                  buildLayout();
+                  setUpWeb();
+                  if (state != null && web.restoreState(state) != null) return;
+                  if (!openShared(getIntent())) web.loadUrl(HOME);
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  openShared(intent);
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle out) {
+                  super.onSaveInstanceState(out);
+                  web.saveState(out);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  web.onPause();
+                  CookieManager.getInstance().flush();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  web.onResume();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  ((ViewGroup) web.getParent()).removeView(web);
+                  web.destroy();
+                  super.onDestroy();
+              }
+
+              @Override
+              @SuppressWarnings("deprecation")
+              public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack();
+                  else super.onBackPressed();
+              }
+
+              private void buildLayout() {
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(BG);
+
+                  LinearLayout bar = row();
+                  address = new EditText(this);
+                  address.setHint("링크나 계정 이름");
+                  address.setSingleLine(true);
+                  address.setTextColor(INK);
+                  address.setHintTextColor(Color.rgb(163, 173, 166));
+                  address.setTextSize(16);
+                  address.setBackground(rounded(CARD));
+                  address.setPadding(dp(16), 0, dp(16), 0);
+                  address.setImeOptions(EditorInfo.IME_ACTION_GO);
+                  address.setOnEditorActionListener((view, action, event) -> {
+                      openTyped(address.getText().toString());
+                      return true;
+                  });
+                  bar.addView(address, new LinearLayout.LayoutParams(0, dp(48), 1));
+                  bar.addView(button("붙여넣기", CARD, INK, view -> paste()), spaced(0));
+                  root.addView(bar);
+
+                  progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  progress.setMax(100);
+                  root.addView(progress, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
+
+                  web = new WebView(this);
+                  web.setBackgroundColor(BG);
+                  root.addView(web, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+                  LinearLayout tools = row();
+                  tools.addView(button("홈", CARD, INK, view -> web.loadUrl(HOME)), new LinearLayout.LayoutParams(0, dp(48), 1));
+                  tools.addView(button("새로고침", CARD, INK, view -> web.reload()), spaced(1.3f));
+                  tools.addView(button("보관함", CARD, INK, view -> openDownloads()), spaced(1.2f));
+                  tools.addView(button("저장", KEY, Color.rgb(29, 22, 0), view -> save()), spaced(1.6f));
+                  root.addView(tools);
+                  setContentView(root);
+                  root.setFocusableInTouchMode(true);
+                  root.requestFocus();
+              }
+
+              private LinearLayout row() {
+                  LinearLayout row = new LinearLayout(this);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                  return row;
+              }
+
+              private LinearLayout.LayoutParams spaced(float weight) {
+                  LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                          weight == 0 ? ViewGroup.LayoutParams.WRAP_CONTENT : 0, dp(48), weight);
+                  params.setMarginStart(dp(8));
+                  return params;
+              }
+
+              private Button button(String label, int fill, int ink, View.OnClickListener action) {
+                  Button button = new Button(this);
+                  button.setText(label);
+                  button.setAllCaps(false);
+                  button.setTextSize(15);
+                  button.setTextColor(ink);
+                  button.setTypeface(Typeface.DEFAULT_BOLD);
+                  button.setBackground(rounded(fill));
+                  button.setStateListAnimator(null);
+                  button.setMinWidth(0);
+                  button.setMinimumWidth(0);
+                  button.setPadding(dp(12), 0, dp(12), 0);
+                  button.setOnClickListener(action);
+                  return button;
+              }
+
+              private GradientDrawable rounded(int color) {
+                  GradientDrawable shape = new GradientDrawable();
+                  shape.setColor(color);
+                  shape.setCornerRadius(dp(14));
+                  return shape;
+              }
+
+              private int dp(int value) {
+                  return Math.round(value * getResources().getDisplayMetrics().density);
+              }
+
+              private void setUpWeb() {
+                  WebSettings settings = web.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+                  settings.setAllowFileAccess(false);
+                  settings.setAllowContentAccess(false);
+                  if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                      WebViewCompat.addDocumentStartJavaScript(web, collector, Collections.singleton("https://www.instagram.com"));
+                      injectedAtStart = true;
+                  }
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onProgressChanged(WebView view, int value) {
+                          progress.setProgress(value);
+                          progress.setVisibility(value < 100 ? View.VISIBLE : View.INVISIBLE);
+                      }
+                  });
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          return !"https".equals(request.getUrl().getScheme());
+                      }
+
+                      @Override
+                      public void onPageStarted(WebView view, String url, Bitmap icon) {
+                          if (!injectedAtStart && onInstagram(url)) view.evaluateJavascript(collector, null);
+                      }
+                  });
+              }
+
+              private static boolean onInstagram(String url) {
+                  return url != null && "www.instagram.com".equals(Uri.parse(url).getHost());
+              }
+
+              private boolean openShared(Intent intent) {
+                  if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return false;
+                  String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+                  Matcher link = POST_LINK.matcher(text == null ? "" : text);
+                  if (!link.find()) {
+                      say("인스타그램 게시물 링크가 아니에요");
+                      return false;
+                  }
+                  web.loadUrl(HOME + link.group(1));
+                  say("화면이 뜨면 저장을 누르세요");
+                  return true;
+              }
+
+              private void openTyped(String text) {
+                  Matcher link = POST_LINK.matcher(text);
+                  Matcher user = USER_NAME.matcher(text.trim());
+                  if (link.find()) web.loadUrl(HOME + link.group(1));
+                  else if (user.matches()) web.loadUrl(HOME + user.group(1) + "/");
+                  else {
+                      say("인스타그램 링크나 계정 이름을 넣으세요");
+                      return;
+                  }
+                  address.setText("");
+                  address.clearFocus();
+                  InputMethodManager keyboard = getSystemService(InputMethodManager.class);
+                  keyboard.hideSoftInputFromWindow(address.getWindowToken(), 0);
+              }
+
+              private void paste() {
+                  ClipData clip = getSystemService(ClipboardManager.class).getPrimaryClip();
+                  if (clip == null || clip.getItemCount() == 0) say("복사한 링크가 없어요");
+                  else openTyped(String.valueOf(clip.getItemAt(0).coerceToText(this)));
+              }
+
+              private void save() {
+                  if (!onInstagram(web.getUrl())) {
+                      say("인스타그램 화면에서 눌러주세요");
+                      return;
+                  }
+                  web.evaluateJavascript("window.__dama ? window.__dama.pick() : null", this::savePicked);
+              }
+
+              private void savePicked(String json) {
+                  if (isFinishing() || isDestroyed()) return;
+                  try {
+                      if (json == null || "null".equals(json)) {
+                          explain("collector=missing");
+                          return;
+                      }
+                      JSONObject post = new JSONObject(json);
+                      JSONArray items = post.getJSONArray("items");
+                      if (items.length() == 0) {
+                          explain(post.optString("diag"));
+                          return;
+                      }
+                      String base = (post.optString("user") + "_" + post.optString("code")).replaceAll("[^A-Za-z0-9_.-]", "")
+                              .replaceAll("^[_.]+", "");
+                      int queued = 0;
+                      for (int i = 0; i < Math.min(items.length(), 30); i++) {
+                          JSONObject item = items.getJSONObject(i);
+                          boolean video = "video".equals(item.optString("kind"));
+                          String name = base + (items.length() > 1 ? "_" + (i + 1) : "") + (video ? ".mp4" : ".jpg");
+                          if (enqueue(item.optString("url"), name, video)) queued++;
+                      }
+                      if (queued > 0) say(queued + "개를 저장하고 있어요");
+                      else explain("url=rejected");
+                  } catch (JSONException error) {
+                      explain("json=invalid");
+                  }
+              }
+
+              private boolean enqueue(String url, String name, boolean video) {
+                  Uri uri = Uri.parse(url);
+                  String host = uri.getHost();
+                  if (!"https".equals(uri.getScheme()) || host == null
+                          || !(host.endsWith(".cdninstagram.com") || host.endsWith(".fbcdn.net"))) return false;
+                  try {
+                      DownloadManager.Request request = new DownloadManager.Request(uri)
+                              .setTitle(name)
+                              .setMimeType(video ? "video/mp4" : "image/jpeg")
+                              .addRequestHeader("User-Agent", web.getSettings().getUserAgentString())
+                              .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                              .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Dama/" + name);
+                      getSystemService(DownloadManager.class).enqueue(request);
+                      return true;
+                  } catch (IllegalArgumentException | IllegalStateException | SecurityException error) {
+                      return false;
+                  }
+              }
+
+              private void explain(String diagnosis) {
+                  new AlertDialog.Builder(this)
+                          .setTitle("저장할 영상을 못 찾았어요")
+                          .setMessage("게시물을 열어 새로고침한 뒤 다시 눌러보세요.\n\n진단: " + diagnosis)
+                          .setPositiveButton("새로고침", (dialog, which) -> web.reload())
+                          .setNegativeButton("닫기", null)
+                          .show();
+              }
+
+              private void openDownloads() {
+                  try {
+                      startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
+                  } catch (ActivityNotFoundException error) {
+                      say("내 파일 > 다운로드 > Dama 폴더를 확인하세요");
+                  }
+              }
+
+              private void say(String text) {
+                  Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+              }
+
+              private String readAsset(String name) {
+                  try (InputStream in = getAssets().open(name)) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buffer = new byte[8192];
+                      for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
+                      return new String(out.toByteArray(), StandardCharsets.UTF_8);
+                  } catch (IOException error) {
+                      throw new IllegalStateException(error);
+                  }
+              }
+          }
+          DAMA_EOF
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_mark.xml' <<'DAMA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:pathData="M54,32 L54,62 M42,51 L54,63 L66,51 M34,60 L34,75 L74,75 L74,60"
+                  android:strokeColor="#1D1600" android:strokeWidth="7" android:strokeLineCap="round" android:strokeLineJoin="round" />
+          </vector>
+          DAMA_EOF
+          mkdir -p 'app/src/main/res/mipmap-anydpi'
+          cat > 'app/src/main/res/mipmap-anydpi/ic_launcher.xml' <<'DAMA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background><color android:color="#FFC544" /></background>
+              <foreground android:drawable="@drawable/ic_mark" />
+          </adaptive-icon>
+          DAMA_EOF
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/values.xml' <<'DAMA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">담아</string>
+              <color name="bg">#101312</color>
+              <style name="AppTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bg</item>
+                  <item name="android:navigationBarColor">@color/bg</item>
+                  <item name="android:colorAccent">#FFC544</item>
+              </style>
+          </resources>
+          DAMA_EOF
+          cat > 'build.gradle' <<'DAMA_EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          DAMA_EOF
+          cat > 'gradle.properties' <<'DAMA_EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          DAMA_EOF
+          cat > 'settings.gradle' <<'DAMA_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'dama'
+          include ':app'
+          DAMA_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk dama.apk
+          gh release delete apk --yes --cleanup-tag || true
+          gh release create apk dama.apk --target "$GITHUB_SHA" --title "Dama APK" --notes "dama.apk"
